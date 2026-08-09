@@ -1,0 +1,388 @@
+---
+title: "How geography shaped the 2016 Colombian Peace Referendum voting behavior"
+author: "Mariana Martinez"
+date: "2026-05-04"
+output:
+  html_document: default
+  pdf_document: default
+bibliography: references2.bib
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE,
+                      warning = FALSE,
+                      message = FALSE)
+```
+
+```{r, echo=FALSE}
+library(tidyverse)
+library(ggplot2)
+library(dplyr)
+library(scales)
+library(lubridate)
+library(gt)
+library(gtExtras)
+library(readxl)
+library(kableExtra)
+library(readr)
+library(haven)
+library(tidyverse) 
+library(maps)
+library(mapdata)
+library(viridis)
+library(RColorBrewer)
+library(sf)
+library(tidycensus)
+library(stringr)
+library(fixest)
+library(knitr)
+```
+
+
+
+```{r}
+# I want to carry out three different regressions to see how different variables affected voting decisions:
+# income/poverty, education, experience with violence. Should also do something about voting turnout and the ppl that abstained
+
+#My research question: What factors drove the vote during the 2016 Total Peace Referendum?
+
+# I would wanna run 3 regressions to see how each factor swayed the vote and then I would also wanna do a map so I can show how the different factors vary in Colombia
+
+referendum_results <- read_excel('./Data/resultados_plebiscito.xls')
+```
+
+```{r}
+poverty_col_untouched <- read_excel('./Data/TerriData_Poverty.xlsx')
+
+# For this dataset I have it throughout the years and in each row I have a municipality and a department and the percetage of people that had pobreza monetaria
+```
+
+
+```{r}
+education_col_untouched <- read_excel('./Data/TerriData_Educ.xlsx')
+# measures access to education as a pct
+```
+
+```{r}
+conflict_col_untouched <- read_excel('./Data/CONFLICT FILES/PANEL_CONFLICTO_Y_VIOLENCIA(2021).xlsx')
+```
+
+
+```{r}
+referendum_results_clean <- referendum_results %>%
+  rename(
+    department = Departamento,
+    municipality = Nombre_Municipio,
+    municipality_code = Codigo_Municipio,
+    pct_yes = `Porcentaje Si`,
+    pct_no = `Porcentaje No`,
+    turnout = Votación,
+    abstention = Abstención
+  ) %>%
+  mutate(
+    municipality_code = as.character(municipality_code)
+  )
+```
+
+
+```{r}
+poverty_clean <- poverty_col_untouched %>%
+  mutate(Año = as.numeric(Año),
+    poverty = as.numeric(str_replace(`Dato Numérico`, ",", ".")) / 100) %>%
+  # colombia uses , as . so i had to change that
+  filter(Año == 2005 & `Código Entidad` != "01001") %>%
+  #got rid of 01001 because that is just the national average
+  rename(municipality_code = `Código Entidad`,
+         municipality = Entidad) %>%
+  mutate(municipality_code = as.character(municipality_code)) %>%
+  group_by(municipality_code) %>%
+  summarise(pre_ref_pov_index = mean(poverty, na.rm = T))
+```
+
+```{r}
+coverage <- poverty_col_untouched %>%
+    group_by(Año) %>%
+    summarise(n_muni = n_distinct(`Código Entidad`))
+#this code shows that only two years have full municipality coverage. 
+```
+
+
+```{r}
+education_clean <- education_col_untouched %>%
+  filter(Año %in% c(2010:2015) & `Código Entidad` != "01001") %>%
+  #got rid of 01001 because that is national average
+  mutate(pct_access_educ = as.numeric(str_replace(`Dato Numérico`, ",", ".")) / 100) %>%
+  rename(municipality_code = `Código Entidad`,
+         municipality = Entidad) %>%
+  mutate(municipality_code = as.character(municipality_code)) %>%
+  group_by(municipality_code) %>%
+  summarise(pre_ref_educ_index = mean(pct_access_educ, na.rm = T))
+```
+
+```{r}
+conflict_clean <- conflict_col_untouched %>%
+  filter(ano %in% c(2010:2015)) %>%
+  select(codmpio, ano,desplazados_expulsion) %>%
+  # this i got from reading the CEDE codebook
+  rename(municipality_code = codmpio,
+         total_displacement = desplazados_expulsion) %>%
+  mutate(municipality_code = as.character(municipality_code)) %>%
+  group_by(municipality_code) %>%
+  summarise(pre_ref_displacement = mean(total_displacement, na.rm = T))
+```
+
+```{r}
+factors_merged <- poverty_clean %>%
+  left_join(education_clean, by = "municipality_code") %>%
+  left_join(conflict_clean, by = "municipality_code") %>%
+  filter(
+    !is.na(pre_ref_educ_index),
+    !is.na(pre_ref_displacement)
+  )
+```
+
+```{r}
+results_and_indic <- referendum_results_clean %>%
+  left_join(factors_merged, by = "municipality_code") %>%
+  filter(
+    !is.na(pre_ref_educ_index),
+    !is.na(pre_ref_displacement),
+    !is.na(pre_ref_pov_index)
+  ) %>%
+  mutate(
+    log_displacement = log(pre_ref_displacement + 1)
+  )
+```
+
+```{r}
+dropped_rows <- referendum_results_clean %>%
+  anti_join(education_clean, by = "municipality_code") 
+#here you can see the municipalities I had to lose
+```
+
+```{r}
+regions_departments <-  data.frame(
+  department = c(
+
+    # Andean
+    "ANTIOQUIA", "BOYACA", "CALDAS", "CUNDINAMARCA",
+    "HUILA", "NORTE DE SANTANDER", "QUINDIO",
+    "RISARALDA", "SANTANDER", "TOLIMA",
+    "BOGOTA",
+ 
+
+    # Caribbean
+    "ATLANTICO", "BOLIVAR", "CESAR", "CORDOBA",
+    "LA GUAJIRA", "MAGDALENA", "SUCRE",
+    "SAN ANDRES", "PROVIDENCIA",
+
+    # Pacific
+    "CAUCA", "CHOCO", "NARIÑO", "VALLE",
+
+    # Amazon
+    "AMAZONAS", "CAQUETA", "GUAINIA",
+    "GUAVIARE", "PUTUMAYO", "VAUPES",
+
+    # Orinoquia
+    "ARAUCA", "CASANARE", "META", "VICHADA"
+    
+  ),
+
+  region = c(
+
+    rep("Andean", 11),
+    rep("Caribbean", 9),
+    rep("Pacific", 4),
+    rep("Amazon", 6),
+    rep("Orinoquia", 4)
+
+  )
+)
+```
+
+```{r}
+results_and_indic_final = results_and_indic %>%
+  left_join(regions_departments, by = "department")
+```
+
+
+```{r}
+# for mapping i might have to diy with coordinates and sf
+# for regression, i might want to control for things such as population density
+# should i do fixed effects within departments? probs yes.
+model <- model_fe <- feols(
+  pct_yes ~ 
+    pre_ref_pov_index +
+    pre_ref_educ_index +
+    pre_ref_displacement 
+  | department,
+  data = results_and_indic
+)
+```
+
+```{r}
+#PLAN
+# - what makes most sense: if poverty and conflict exposure inc likelihood of yes, then it makes sense for the yes
+# to have won, but it didn't
+# - next steps: would be worth exploring chloropleth map to see where yes/no concentrated, if that says smth systematically different from yes/no voters
+# if the yes was concentrated in certain regions, I could check the indexes for the three factors
+# if the factors make sense, i could then start looking at voting turnout ?????
+
+# policy implications: the peace was not properly structured anyway-- could it be that more educated people can understadn the drawbacks of such fasttracking?? more education???
+```
+
+```{r}
+colombia_boundaries_municipality_untouched <- read_sf("Data/col-administrative-divisions-shapefiles/col_admbnda_adm2_mgn_20200416.shp")
+```
+
+```{r}
+boundaries_clean <- colombia_boundaries_municipality_untouched %>%
+  mutate(municipality_code = str_remove_all(ADM2_PCODE, "CO"))
+# making sure that the keys are all the same as the one in the results dataset 
+```
+
+
+```{r}
+map_data <- boundaries_clean %>%
+  left_join(referendum_results_clean, by = "municipality_code")
+```
+
+
+```{r}
+voting_outcome_map <- map_data %>%
+  ggplot() +
+  geom_sf(aes(fill = pct_yes)) +
+  scale_fill_gradient(low = "yellow",
+                      high = "purple") +
+  labs(title = "2016 Peace Referendum Support for 'Yes'",
+       fill = "Voted Yes (%)") +
+  theme_void()
+```
+
+
+```{r}
+capital <- results_and_indic_final %>%
+  filter(department == "BOGOTA")
+
+g1 <- results_and_indic_final %>%
+  ggplot(aes(x= pre_ref_pov_index, y = pct_yes)) +
+  geom_point(aes(color = region), alpha = 0.8) +
+  geom_smooth(method = "lm", color = "black") +
+  
+  geom_point(data = capital, aes(x = pre_ref_pov_index, y = pct_yes), 
+             color = "red", shape = 23, size = 2, fill = "red") +
+  geom_text(data = capital, aes(label = department), nudge_y = 3, size = 2, color = "red") +
+  
+  geom_vline(xintercept = 0.75, color = "red", lty = 2, size = 1) +
+  
+  xlab("% of Population Living in 'Monetary Poverty'") +
+  ylab("% of Votes for 'Yes'") +
+  ggtitle("Municipal poverty levels and support for 'yes' in referendum",
+          subtitle = "High levels of poverty were correlated with stronger support for the 2016 Peace Referendum") +
+  theme_bw()
+```
+
+```{r}
+g2 <- results_and_indic_final %>%
+  ggplot(aes(x= log_displacement, y = pre_ref_educ_index)) +
+  geom_point(aes(color = region), alpha = 0.8) +
+  geom_smooth(method = "lm", color = "black") +
+  
+  xlab("Log of Exposure to Conflict") +
+  ylab("% Access to Education") +
+  ggtitle("Exposure to conflict as a predictor of access to education",
+          subtitle = "Areas with more violence are less likely to have high levels of education") +
+  theme_bw()
+```
+
+```{r}
+t1 <- results_and_indic_final %>%
+  mutate(municipal_vote = case_when(pct_yes >= 50.0 ~ "YES",
+                                    pct_yes < 50.0 ~ "NO")) %>%
+  arrange(desc(pre_ref_displacement)) %>%
+  head(10) %>%
+  select(region, department, municipality, pre_ref_displacement, municipal_vote) %>%
+  mutate(region = toupper(region)) %>%
+  gt() %>%
+  fmt_number(column = "pre_ref_displacement", suffixing = TRUE) %>%
+  cols_label("region" = "Region",
+             "department" = "Department",
+             "municipality" = "Municipality",
+             "pre_ref_displacement" = "Avg. people displaced",
+             "municipal_vote" = "Voting Outcome") %>%
+  cols_align(align = "left", columns = everything()) %>%
+  tab_header("Municipalities Most Affected by Armed Conflict Prior to the 2016 Referendum",
+             subtitle = "Conflict exposure measured by average number of people displaced by guerrilla conflict") %>%
+  gt_theme_nytimes() %>%
+  tab_options(heading.title.font.size = 18,
+              table.border.top.color = "black",
+              table.border.top.width = px(2),
+              column_labels.border.bottom.color = "black",
+              column_labels.border.bottom.width = px(2),
+              table.border.bottom.color = "black")
+```
+
+
+On October 2nd, 2016 Colombians witnessed a historical event: through a referendum Colombian citizens would be able to shape the future of the armed conflict. The Colombian Armed Conflict can be traced back to 1964 with the creation of the two main guerrilla groups— FARC and ELN, even though the violence began far before, and for a long time it was the world’s longest running civil war. 
+
+After numerous attempts to bring peace, the Santos administration marked a significant shift as it started official peace dialogues with FARC in 2012. The Peace Agreement would have created special courts to try crimes committed during the conflict, in addition to giving more lenient sentences to guerrilla members, giving them the chance to avoid serving time in prison. In what is by many considered a shocking result, the Colombian people rejected the peace agreement with 50.2% of the voters casting a ballot for the “no”. 
+
+Geography has heavily influenced Colombian politics, shaping security and economic outcomes. The Referendum results are no different: geography caused Colombian people to have different lived experiences of the conflict, which influenced referendum behavior across the 1123 municipalities. To understand how geography shaped the Colombian experience of the armed conflict, this paper tracked three main factors— poverty, education access, and conflict exposure— across the country to understand how different experiences of the conflict caused voters to move between the “yes” and the “no”. 
+
+The map below illustrates the 2016 Referendum results across the 1123 municipalities in Colombia. The purple parts of the map represent municipalities that voted “yes”, while the yellow are the municipalities where the “no” was more overwhelming. A pattern can quickly be observed: the South and West of the country tended to support the Referendum, while the Andean region— in the center of the country— rejected the Referendum. 
+
+```{r, echo= FALSE}
+voting_outcome_map
+```
+
+Colombia’s geography is characterized by the three Andean mountains that cross the country North to South, which limits the reach of the law. Accessing the Pacific (West) and Amazon (south) regions has been significantly more challenging for the government, and municipalities are left responsible for providing essential services such as education and water supply. This creates so-called territorial vacuums that increase inequality and facilitate the spread of armed conflict. On the other hand, the Andean region has been able to enjoy the benefits of centralized operations in the capital city, Bogota, that drive economic growth and infrastructure development. 
+
+Geography caused an uneven experience of state capacity, shaping what version of Colombia people got to experience. Being further away from the center and therefore, the government itself, increased the likelihood of being exposed to conflict and living in municipalities where groups such as FARC or ELN became the state. 
+
+The chart below shows the municipalities with the highest incidence of violence prior to 2016, as measured by the number of people who’ve had their land taken away by guerrilla groups.  These municipalities are mostly located in the Pacific and Caribbean regions, highlighting the uneven exposure to conflict caused by geographic features such as the Andean hills and remote coastlines of the Pacific. All of these municipalities voted “Yes” on the Referendum. In fact, an increase in 1,000 displaced people was roughly associated with a 1.16 percentage point increase in support for the “Yes” vote. 
+
+```{r, echo=FALSE}
+t1
+```
+
+Municipalities that had more exposure to conflict had more incentive to support peace, regardless of the legal framings. One of the most common arguments from the supporters of the “No” vote was that it ignored the basic notion of justice, letting guerrilla members “get away with murder”. However, people who had to experience conflict were more likely to seek an end of conflict over ideological or ethical objections. Decisions in these municipalities were made with a very different set of facts, experiences and considerations in mind. 
+
+Being further away from the center of the country, also caused an increase in “Monetary Poverty” rates which describes households that can’t afford a fixed basket of goods and services. The graph below shows the correlation between monetary poverty before 2016, as experienced by regions and support for the Referendum. An increase in poverty of one percentage point is associated with a 0.15 percentage point increase in support for the “Yes” vote. Municipalities that lie more towards the right of the graph, with higher levels of poverty, also tend to be from the Caribbean, Pacific or Amazon regions. 
+
+```{r, echo=FALSE}
+g1
+```
+
+Across the country there’s also differences in access to education, which had an impact as well on voting outcomes. Surprisingly, areas where there was higher access to education showed less support for the Peace Process. A 0.09 percentage point decrease in support for the “Yes” can be linked to a one percentage point increase in education. 
+
+Higher levels of education mean that people were more exposed to political debate and criticisms of FARC, as well as the Peace Agreement, making skepticism more likely. Most interestingly, peripheral municipalities that were likely to support the Referendum, also happened to have lower levels of education. The graph below shows the correlation between conflict exposure and access to education. Once again, the Pacific region seems to be towards the end of the spread. Knowing that the Pacific region also had the highest level of conflict exposure and poverty, it is possible to see how crucial geography was in shaping different factors that drove voting outcomes. 
+
+```{r, echo=FALSE}
+g2
+```
+
+One thing is clear: geographical differences in Colombia were a key driver of Referendum voting outcomes by municipality. Geography in Colombia played a major role shaping factors such as poverty, education and conflict exposure, which are all highly correlated with support for the “Yes” ballot. Municipalities did not vote based on the same priorities, which exposes the deeply rooted inequalities in the country. The outcomes in the 2016 Referendum were the result of unequal experiences of the Colombian state, more than purely ideological differences.  
+
+
+# Methodology Report
+
+## Data Acquisition
+
+The first dataset that will be used to answer this question are the results from the referendum itself. This data was downloaded from the UN OCHA (Office for the Coordination of Human Affairs) @plebiscito, which is a compiled version of the original data gathered by the Registraduria Nacional in Colombia. The data includes the percentage of the population that voted yes vs no for the referendum in the different municipalities in Colombia. In addition, it includes the voter turnout as a percentage and the abstentions per municipality as a percentage as well. The dataset contains information from all the 1123 municipalities and 33 departments. 
+
+The three factors this paper analyzes are poverty, education level and exposure to conflict in given areas of Colombia. The idea is to evaluate how these factors swayed the referendum vote one way or another. Data on poverty and education  was found on the National Planning Department (NPD), which is in charge of economic policy and other public policy research areas (@terridata). From their database, I downloaded two different datasets, one that has a poverty indicator throughout the years in different municipalities. The indicator is the percentage of the population in each municipality experiencing "pobreza monetaria", which is a Colombian indicator that describes households that can't afford a fixed basket of goods and services. The other dataset, has access to education as a percentage. For the conflict variable, I accessed CEDE, which is a database compiled by Universidad de los Andes. The dataset contains information from 1993-2020 on killings, attacks, displacement and cocaine production at the municipality level.
+
+## Cleaning the Data
+
+
+When cleaning the data, the first thing that I had to do was narrow down the NPD data to the 2010-2015 period. This window was chosen in order to get a better idea of what the different variables had looked like on average previous to the referendum. This approach was safer than just getting the 2016 data, since there could be spikes in violence or poverty that would not necessarily reflect how the region was doing overall. This could throw off the analysis by increases the regression coefficients by more than they actually are. So, I filtered each of the three NPD datasets to have only 2010-2015 period, in order to have my dependent variables be "pre treatment" averages that reflect historical exposure to the three selected factors. For the CEDE dataset (@cede_conflict), I did the same thing and I narrowed down the focus to number of people displaced by the conflict per municipality, since I thought that would be an accurate indicator of how affected by conflict the region was. Then, for each dataset, I aggregated by municipality and got an average of each of the three factors in order to understand the state of the municipality pre-referendum. 
+
+After this initial cleaning, I had a sample with poverty data from 64 municipalities, for education I had data from 1135 municipalities and for conflict I had a sample with data from 1125 municipalities.The low amount of observations from the poverty dataset shows that income data is not consistently recorded across municipalities over time: when testing for a 2002-2015 window, the number of municipalities with data went to 1135. After doing some deeper inspection, I found that for every year in the given dataset, only two years collected poverty data from all municipalities: 2005 and 2018. So, for the purpose of this project I decided to use the 2005 data. While not ideal, since it's older than I would have liked to, it is the last year with full municipality coverage on poverty. I'm confident however, that the 2005 data can be representative of the pre-referendum economic conditions given the fact that poverty doesn't change drastically year to year and 2005 can still reflect structural conditions and it gave me 1135 observations. 
+
+After this second cleaning, I merged the three datasets using the municipality code as a key, in order to be able to see the incidence of all three factors side by side. Because I had information on poverty and education access for all 1135 municipalities, I did not have to worry about dropping data on this initial merge. However, when merged with conflict, there would be 10 municipalities from which I wouldn't have information on displacement. I decided to drop those observations since, it represented less than 1% of my entire data and it wouldn't have a negative impact on my analysis overall. Finally, I merged that big dataset with the referendum results dataset in order to have the referendum results next to the three indicators. Similarly, when doing this final merge I had to drop data from 12 municipalities, since the referendum results were only available for 1123 municipalities. Yet since this represented less than 1% of my sample, I decided it would be okay to drop it. The municipalities dropped belonged to the Amazonas, Guania, Choco and San Andres. However the final dataset to be used for analysis still had plenty of information on other municipalities in these departments, making the loss less significant.
+
+## Data Analysis
+
+For the data analysis, I wanted to understand how the three studied factors predicted the "yes" vote. For this, I ran a fixed effects regression, in order to control for departmental/regional differences such as population, geography, political history, and other time-invariant confounders. The regression gave me statistically significant results for all three cases. 
+
+# References
